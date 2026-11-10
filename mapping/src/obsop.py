@@ -22,7 +22,8 @@ from scipy.sparse import csc_matrix, csr_matrix
 from scipy.spatial.distance import cdist
 from scipy.spatial import cKDTree, Delaunay, KDTree
 import pyinterp
-import jax.numpy as jnp 
+from pyinterp.geometry.geographic import Spheroid
+import jax.numpy as jnp
 from jax import jit
 import jax
 
@@ -1014,19 +1015,21 @@ class Obsop_interp_l4(Obsop_interp):
                     def _regrid_unstructured(lon_target, lat_target, lon, lat, var):
                         
                         # Spatial interpolation 
-                        mesh = pyinterp.RTree() 
+                        # (lon, lat) on WGS84, converted to ECEF internally
+                        mesh = pyinterp.RTree3D(spheroid=Spheroid())
                         if len(lon_target.shape)==1:
                             lon_target, lat_target = np.meshgrid(lon_target, lat_target)
-                        lons = lon.ravel()
-                        lats = lat.ravel()
-                        var_regridded = np.zeros((lat_target.shape[0],lon_target.shape[1])) 
-                        data = np.array(var) 
-                        mask = np.isnan(lons) | np.isnan(lats) | np.isnan(data) 
+                        lons = np.asarray(lon, dtype=np.float64).ravel()
+                        lats = np.asarray(lat, dtype=np.float64).ravel()
+                        var_regridded = np.zeros((lat_target.shape[0],lon_target.shape[1]))
+                        data = np.asarray(var, dtype=np.float64)
+                        mask = np.isnan(lons) | np.isnan(lats) | np.isnan(data)
                         data = data[~mask]
                         mesh.packing(np.vstack((lons[~mask], lats[~mask])).T, data)
-                        idw, _ = mesh.radial_basis_function(
-                            np.vstack((lon_target.ravel(), lat_target.ravel())).T,
-                            within=True,
+                        idw, _ = pyinterp.radial_basis_function(
+                            mesh,
+                            np.vstack((lon_target.ravel(), lat_target.ravel())).T.astype(np.float64),
+                            boundary_check='envelope',
                             k=4,
                             rbf='multiquadric',
                             epsilon=None,

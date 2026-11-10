@@ -149,12 +149,18 @@ class State:
             self.geo_grid = False
             self.mask = None
             self.sponge_mask = None  # sponge footprint for obs exclusion (set by Model_qgsw)
+            # Angle (rad, counter-clockwise) between the grid x axis and east,
+            # and exact projection metrics; only GRID_PROJ provides them.
+            self.angle = None
+            self._proj_metrics = None
             if config.GRID.super == 'GRID_GEO':
                 self.ini_geo_grid(config.GRID)
             elif config.GRID.super == 'GRID_CAR':
                 self.ini_car_grid(config.GRID)
             elif config.GRID.super == 'GRID_FROM_FILE':
                 self.ini_grid_from_file(config.GRID)
+            elif config.GRID.super == 'GRID_PROJ':
+                self.ini_proj_grid(config.GRID, verbose=verbose)
             elif config.GRID.super == 'GRID_RESTART':
                 self.ini_grid_restart()
             else:
@@ -164,6 +170,8 @@ class State:
             #    self.lon = self.lon%360
 
             self.ny,self.nx = self.lon.shape
+            if self.angle is None:
+                self.angle = np.zeros((self.ny, self.nx))
 
             self.lon_min = np.nanmin(self.lon)
             self.lon_max = np.nanmax(self.lon)
@@ -176,11 +184,24 @@ class State:
                 self.lon_unit = '0_360'
 
             # Mask
-            if config.GRID.super != 'GRID_FROM_FILE' or config.GRID.var_name_mask is None:
+            if config.GRID.super == 'GRID_PROJ':
+                # Land mask from the reference file (if any), combined with
+                # the usual mask file (name_init_mask) when one is given.
+                mask_ref = self.mask
+                if mask_ref is None or config.GRID.name_init_mask is not None:
+                    self.ini_mask(config.GRID)
+                    if mask_ref is not None:
+                        self.mask = np.asarray(self.mask, dtype=bool) | mask_ref
+            elif config.GRID.super != 'GRID_FROM_FILE' or config.GRID.var_name_mask is None:
                 self.ini_mask(config.GRID)
 
             # Compute cartesian grid 
-            DX,DY = grid.lonlat2dxdy(self.lon,self.lat)
+            if self._proj_metrics is not None:
+                # Exact geodesic spacing from the projection (GRID_PROJ)
+                DX, DY = (np.array(a, dtype=np.float64, copy=True)
+                          for a in self._proj_metrics)
+            else:
+                DX,DY = grid.lonlat2dxdy(self.lon,self.lat)
             dx = np.nanmean(DX)
             dy = np.nanmean(DY)
 
@@ -334,6 +355,38 @@ class State:
         dsin.close()
         del dsin
         
+    def ini_proj_grid(self, config, verbose=True):
+        """
+        NAME
+            ini_proj_grid
+
+        DESCRIPTION
+            Create a state grid regular in the (x, y) coordinates of a map
+            projection, e.g. NorKyst800's polar stereographic grid, read from
+            a reference file and optionally cropped and strided (see
+            GRID_PROJ in config_default.py and tools.build_proj_grid).
+        """
+        g = grid.build_proj_grid(config, verbose=verbose)
+        self.lon = g['lon']
+        self.lat = g['lat']
+        self.angle = g['angle']
+        self._proj_metrics = (g['DX'], g['DY'])
+        self.x_proj = g['x']
+        self.y_proj = g['y']
+        self.crs_wkt = g['crs_wkt']
+        self.ref_i_idx = g['i_idx']
+        self.ref_j_idx = g['j_idx']
+        if g['mask'] is not None:
+            self.mask = g['mask']
+        self.present_date = config.init_date
+        # Bounding box for code that reads it from config.GRID (e.g. DIAG)
+        for key, value in (('lon_min', np.nanmin(self.lon)),
+                           ('lon_max', np.nanmax(self.lon)),
+                           ('lat_min', np.nanmin(self.lat)),
+                           ('lat_max', np.nanmax(self.lat))):
+            if config.get(key) is None:
+                config[key] = float(value)
+
     def ini_grid_restart(self):
         # Look for last output
         files = sorted(glob.glob(os.path.join(self.path_save,self.name_exp_save+'*.nc')))
@@ -394,7 +447,7 @@ class State:
         # (e.g. GRID_CAR pole-most row overflowing past ±180 because of the
         # 1/cos(lat) scaling), slicing in longitude would drop the wrap region
         # and pyinterp would return NaN there -- flagging real ocean as land.
-        # In that case, keep the full periodic axis and rely on is_circle=True.
+        # In that case, keep the full periodic axis and rely on period=360.
         ds_lon_min = float(ds[name_lon].data.min())
         ds_lon_max = float(ds[name_lon].data.max())
         tile_overflows_axis = (self.lon.min() < ds_lon_min - 1e-6
@@ -417,18 +470,19 @@ class State:
         elif len(var.shape)==3:
             mask = var[0,:,:]
         
-        # Interpolate to state grid. Force a circular longitude axis whenever
+        # Interpolate to state grid. Force a periodic longitude axis whenever
         # the tile overflows the native axis range, so pyinterp wraps queries
         # by ±360 (otherwise out-of-range points return NaN and get masked).
         if self.lon_unit=='-180_180' or tile_overflows_axis:
-            is_circle = True
+            period = 360.0
         else:
-            is_circle = False
-        x_source_axis = pyinterp.Axis(lon, is_circle=is_circle)
+            period = None
+        x_source_axis = pyinterp.Axis(lon, period=period)
         y_source_axis = pyinterp.Axis(lat)
         x_target = self.lon.T
         y_target = self.lat.T
-        grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis, mask.T)
+        grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis,
+                                      np.asarray(mask.T))
         mask_interp = pyinterp.bivariate(grid_source,
                                         x_target.flatten(),
                                         y_target.flatten(),
@@ -446,6 +500,48 @@ class State:
         
         self.mask += (np.isnan(self.lon) + np.isnan(self.lat)).astype(bool)
             
+    def _vector_pairs(self, names):
+        """(u_name, v_name) pairs among names: u/v, ug/vg, u_ml/v_ml, U_interp/V_interp,
+        mdu/mdv... (u/v as first or last character, the rest of the name identical).
+
+        Set ``State.vector_pairs = [(u, v), ...]`` to override the name convention.
+        """
+        pairs = getattr(self, 'vector_pairs', None)
+        if pairs is not None:
+            return [(u, v) for u, v in pairs if u in names and v in names]
+        swap = {'u': 'v', 'U': 'V'}
+        out = []
+        for u in names:
+            candidates = []
+            if u[:1] in swap:                       # u, ug, u_ml, U_interp ...
+                candidates.append(swap[u[0]] + u[1:])
+            if len(u) > 1 and u[-1] in swap:        # mdu, Fu ...
+                candidates.append(u[:-1] + swap[u[-1]])
+            for v in candidates:
+                if v in names and v != u and (u, v) not in out:
+                    out.append((u, v))
+                    break
+        return out
+
+    def _to_east_north(self, u, v):
+        """Rotate grid-relative (u, v) to (east, north) on the h grid, or None.
+
+        ``self.angle`` is the angle (rad, counter-clockwise) from east to the
+        grid x axis. C-grid components are first averaged to cell centres.
+        """
+        u, v = np.asarray(u), np.asarray(v)
+        out_dtype = np.result_type(u, v)
+        u, v = u.astype(np.float64), v.astype(np.float64)
+        if (u.shape[-2:] == (self.ny, self.nx + 1)
+                and v.shape[-2:] == (self.ny + 1, self.nx)):
+            u = 0.5 * (u[..., :, 1:] + u[..., :, :-1])
+            v = 0.5 * (v[..., 1:, :] + v[..., :-1, :])
+        if u.shape != v.shape or u.shape[-2:] != (self.ny, self.nx):
+            return None
+        c, s = np.cos(self.angle), np.sin(self.angle)
+        return ((u * c - v * s).astype(out_dtype),
+                (u * s + v * c).astype(out_dtype))
+
     def save_output(self,date,name_var=None,grid_type=None,dtype=None):
         output_var_collector = getattr(
             self, '_output_var_collector', None)
@@ -495,11 +591,24 @@ class State:
 
         if name_var is None:
             name_var = self.var.keys()
-         
-        var = {}              
+
+        # On rotated grids (non-zero angle, e.g. GRID_PROJ), each velocity pair
+        # (u, v) is also saved as '<u>_east' / '<v>_north' on the h grid. The
+        # grid-relative u, v are kept unchanged (needed for restarts and BCs).
+        name_var = list(name_var)
+        east_north = {}
+        if self.angle is not None and np.any(self.angle != 0):
+            for u_name, v_name in self._vector_pairs(name_var):
+                uv = self._to_east_north(self.var[u_name], self.var[v_name])
+                if uv is not None:
+                    east_north[u_name + '_east'], east_north[v_name + '_north'] = uv
+            name_var += [n for n in east_north if n not in name_var]
+
+        var = {}
         for name in name_var:
 
-            var_to_save = +np.array(self.var[name])
+            var_to_save = +np.array(east_north[name] if name in east_north
+                                    else self.var[name])
             if dtype is not None and np.issubdtype(var_to_save.dtype, np.floating):
                 var_to_save = var_to_save.astype(dtype, copy=False)
 
@@ -1110,6 +1219,11 @@ class State:
         other.lon_v = self.lon_v
         other.lat_v = self.lat_v
         other.geo_grid = self.geo_grid
+        other.angle = getattr(self, 'angle', None)
+        other._proj_metrics = getattr(self, '_proj_metrics', None)
+        for name in ('x_proj', 'y_proj', 'crs_wkt', 'ref_i_idx', 'ref_j_idx'):
+            if hasattr(self, name):
+                setattr(other, name, getattr(self, name))
         other.preserve_device_arrays = self.preserve_device_arrays
         other._output_var_collector = getattr(
             self, '_output_var_collector', None)

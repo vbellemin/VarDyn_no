@@ -1177,7 +1177,8 @@ def Inv_4Dvar(config=None,State=None,Model=None,dict_obs=None,Obsop=None,Basis=N
         
         # Run minimization 
         from decimal import Decimal
-        import time
+        # `time` is imported at module level; a local `import time` here would
+        # make it a local name of Inv_4Dvar and break the `fun` closure above.
         class Wrapper:
             def __init__(self):
                 J0, G0 = fun(Xopt)
@@ -1530,7 +1531,11 @@ class Variational:
     def cost_precision(self):
         """Scope float64 to cost/control algebra, never to model tracing."""
         if self.cost_dtype == jnp.float64 and not USE_FLOAT64:
-            return jax.experimental.enable_x64()
+            # jax.experimental.enable_x64 was removed in recent JAX releases;
+            # jax.enable_x64(True) is its replacement.
+            if hasattr(jax.experimental, 'enable_x64'):
+                return jax.experimental.enable_x64()
+            return jax.enable_x64(True)
         return nullcontext()
 
     def _prepare_scan_schedule(self):

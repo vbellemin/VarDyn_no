@@ -33,7 +33,7 @@ except ImportError:
     warnings.warn('jaxparrow not installed, some jax functions will not be available')
 
 
-from . import  tools as grid 
+from . import tools as grid 
 from .exp import Config as Config
 
 
@@ -116,6 +116,8 @@ class _BcFields:
         self.lon = State.lon
         self.lat = State.lat
         self.mask = State.mask
+        # Angle (rad) from east to the grid x axis; non-zero on rotated grids
+        self.angle = getattr(State, "angle", None)
 
         lon_min = np.nanmin(self.lon)
         lon_max = np.nanmax(self.lon)
@@ -130,7 +132,18 @@ class _BcFields:
         _ds.close()
 
         try:
-            if np.sign(ds[config_bc.name_lon].data.min()) == -1 and State.lon_unit == '0_360':
+            if ds[config_bc.name_lon].ndim == 1:
+                # Express BC longitudes within ±180° of the model domain centre,
+                # so that data on both sides of the domain stay contiguous with
+                # it. Converting to State.lon_unit instead (e.g. 0_360) sends the
+                # data just west of 0° to ~360° and the cropping below drops
+                # them, leaving NaN (then 0) columns on the western boundary.
+                lon_centre = 0.5 * (lon_min + lon_max)
+                lon_src = ds[config_bc.name_lon].data
+                ds = ds.assign_coords({config_bc.name_lon: (
+                    (config_bc.name_lon,
+                     (lon_src - lon_centre + 180) % 360 + lon_centre - 180))})
+            elif np.sign(ds[config_bc.name_lon].data.min()) == -1 and State.lon_unit == '0_360':
                 ds = ds.assign_coords({config_bc.name_lon: ((config_bc.name_lon, ds[config_bc.name_lon].data % 360))})
             elif np.sign(ds[config_bc.name_lon].data.min()) >= 0 and State.lon_unit == '-180_180':
                 ds = ds.assign_coords({config_bc.name_lon: ((config_bc.name_lon, (ds[config_bc.name_lon].data + 180) % 360 - 180))})
@@ -182,18 +195,10 @@ class _BcFields:
         ds.close()
 
     def interp(self, time):
-        if self.time_bc is not None and self.time_bc.size > 1:
-            if len(time.shape) == 0:
-                time = np.array([time])
-            elif len(time.shape) == 1:
-                time = np.ascontiguousarray(time)
-            else:
-                sys.exit('Time dimension must be 1D or 0D')
-
-        if time.size > 1 and type(time[0]) != np.datetime64:
-            time = np.array([np.datetime64(dt) for dt in time])
-        elif time.size == 1 and type(time) != np.datetime64:
-            time = np.array([np.datetime64(time)])
+        # Accept a scalar or 1D array of datetime64 / datetime / str
+        time = np.atleast_1d(np.asarray(time, dtype='datetime64[ns]'))
+        if time.ndim != 1:
+            sys.exit('Time dimension must be 1D or 0D')
 
         if len(self.lon_bc.shape) == 1 and len(self.lat_bc.shape) == 1:
             var_interp = self._interp_3D(time)
@@ -282,119 +287,162 @@ class _BcFields:
                 f"lat {lat_bc.shape}"
             )
 
-        return pyinterp.Axis(lon_bc, is_circle=True), pyinterp.Axis(lat_bc)
+        return pyinterp.Axis(lon_bc, period=360.0), pyinterp.Axis(lat_bc)
+
+    def _time_weights(self, time):
+        """Source-time indices and linear weights for the requested times."""
+        if self.time_bc is None or self.time_bc.size <= 1:
+            return None
+        tbc = self.time_bc
+        i0 = np.clip(np.searchsorted(tbc, time, side='right') - 1, 0, len(tbc) - 2)
+        i1 = i0 + 1
+        t0f = tbc[i0].astype('datetime64[ns]').astype(np.float64)
+        t1f = tbc[i1].astype('datetime64[ns]').astype(np.float64)
+        ttf = time.astype('datetime64[ns]').astype(np.float64)
+        denom = np.where(t1f > t0f, t1f - t0f, 1.0)
+        w1 = (ttf - t0f) / denom
+        w1 = np.where(time < tbc[0], 0.0, w1)
+        w1 = np.where(time > tbc[-1], 1.0, w1)
+        needed = np.unique(np.concatenate([i0, i1]))
+        pos = {int(k): n for n, k in enumerate(needed)}
+        return dict(i0=i0, i1=i1, w0=1.0 - w1, w1=w1, needed=needed, pos=pos)
+
+    def _targets(self, kind):
+        """Target lon, lat and land mask: h points ('h'), u-faces ('U') or v-faces ('V')."""
+        if kind == 'U':
+            lon_t = np.zeros((self.lon.shape[0], self.lon.shape[1] + 1))
+            lat_t = np.zeros((self.lat.shape[0], self.lat.shape[1] + 1))
+            lon_t[:, 1:-1] = (self.lon[:, 1:] + self.lon[:, :-1]) / 2.
+            lon_t[:, 0] = self.lon[:, 0] - (self.lon[:, 1] - self.lon[:, 0]) / 2.
+            lon_t[:, -1] = self.lon[:, -1] + (self.lon[:, -1] - self.lon[:, -2]) / 2.
+            lat_t[:, 1:-1] = (self.lat[:, 1:] + self.lat[:, :-1]) / 2.
+            lat_t[:, 0] = self.lat[:, 0] - (self.lat[:, 1] - self.lat[:, 0]) / 2.
+            lat_t[:, -1] = self.lat[:, -1] + (self.lat[:, -1] - self.lat[:, -2]) / 2.
+            mask_t = np.zeros((self.mask.shape[0], self.mask.shape[1] + 1), dtype=bool)
+            mask_t[:, 1:-1] = self.mask[:, :-1] | self.mask[:, 1:]
+            mask_t[:, 0] = self.mask[:, 0]
+            mask_t[:, -1] = self.mask[:, -1]
+        elif kind == 'V':
+            lon_t = np.zeros((self.lat.shape[0] + 1, self.lat.shape[1]))
+            lat_t = np.zeros((self.lat.shape[0] + 1, self.lat.shape[1]))
+            lon_t[1:-1, :] = (self.lon[1:, :] + self.lon[:-1, :]) / 2.
+            lon_t[0, :] = self.lon[0, :] - (self.lon[1, :] - self.lon[0, :]) / 2.
+            lon_t[-1, :] = self.lon[-1, :] + (self.lon[-1, :] - self.lon[-2, :]) / 2.
+            lat_t[1:-1, :] = (self.lat[1:, :] + self.lat[:-1, :]) / 2.
+            lat_t[0, :] = self.lat[0, :] - (self.lat[1, :] - self.lat[0, :]) / 2.
+            lat_t[-1, :] = self.lat[-1, :] + (self.lat[-1, :] - self.lat[-2, :]) / 2.
+            mask_t = np.zeros((self.mask.shape[0] + 1, self.mask.shape[1]), dtype=bool)
+            mask_t[1:-1, :] = self.mask[:-1, :] | self.mask[1:, :]
+            mask_t[0, :] = self.mask[0, :]
+            mask_t[-1, :] = self.mask[-1, :]
+        else:
+            lon_t, lat_t, mask_t = self.lon, self.lat, self.mask
+        return lon_t, lat_t, mask_t
+
+    def _target_kind(self, name):
+        return name if self.c_grid and name in ('U', 'V') else 'h'
+
+    def _target_angle(self, kind):
+        """Grid angle (rad, from east to the grid x axis) on h points or C-grid faces."""
+        if kind == 'h':
+            return self.angle
+        z = np.exp(1j * self.angle)        # average angles on the unit circle
+        if kind == 'U':
+            zf = np.concatenate([z[:, :1], 0.5 * (z[:, 1:] + z[:, :-1]), z[:, -1:]], axis=1)
+        else:
+            zf = np.concatenate([z[:1], 0.5 * (z[1:] + z[:-1]), z[-1:]], axis=0)
+        return np.angle(zf)
+
+    def _interp_source(self, name, lon_t, lat_t, mask_t, time, tw):
+        """Interpolate source variable `name` onto the target points, in space and time."""
+        out_shape = lon_t.shape
+        x_flat = lon_t.T.ravel()
+        y_flat = lat_t.T.ravel()
+        da = self.var[name]
+
+        if tw is None:
+            src, x_source_axis, y_source_axis = self._prepare_source_2D(name, da)
+            grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis, src.T)
+            _slice = pyinterp.bivariate(grid_source, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
+            _slice[mask_t] = np.nan
+            return np.repeat(_slice[np.newaxis, :, :], len(time), axis=0)
+
+        i0, i1, w0, w1, pos = tw['i0'], tw['i1'], tw['w0'], tw['w1'], tw['pos']
+        src, x_source_axis, y_source_axis = self._prepare_source_3D(name, da, tw['needed'])
+
+        # Land/no-data masks are normally invariant through time.
+        # Reuse one nearest-neighbour index map for the entire stack,
+        # instead of solving the same Gauss-Seidel fill independently for
+        # every date.  Model-specific set_bc still applies its established
+        # target-grid land/coast handling afterwards.
+        filled = _fill_nan_nearest(src)
+
+        nt_out = len(time)
+        n_needed = src.shape[0]
+        result = np.empty((nt_out,) + out_shape, dtype=np.float64)
+
+        if nt_out > n_needed:
+            spatial = np.empty((n_needed,) + out_shape, dtype=np.float64)
+            for k in range(n_needed):
+                g2 = pyinterp.Grid2D(x_source_axis, y_source_axis, np.ascontiguousarray(filled[k].T))
+                spatial[k] = pyinterp.bivariate(g2, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
+            for t in range(nt_out):
+                k0 = pos[int(i0[t])]
+                k1 = pos[int(i1[t])]
+                if k0 == k1 or w1[t] == 0.0:
+                    result[t] = spatial[k0]
+                elif w1[t] == 1.0:
+                    result[t] = spatial[k1]
+                else:
+                    result[t] = w0[t] * spatial[k0] + w1[t] * spatial[k1]
+                result[t][mask_t] = np.nan
+        else:
+            for t in range(nt_out):
+                k0 = pos[int(i0[t])]
+                k1 = pos[int(i1[t])]
+                if k0 == k1 or w1[t] == 0.0:
+                    blend = filled[k0]
+                elif w1[t] == 1.0:
+                    blend = filled[k1]
+                else:
+                    blend = w0[t] * filled[k0] + w1[t] * filled[k1]
+                g2 = pyinterp.Grid2D(x_source_axis, y_source_axis, np.ascontiguousarray(blend.T))
+                interp = pyinterp.bivariate(g2, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
+                interp[mask_t] = np.nan
+                result[t] = interp
+        return result
 
     def _interp_3D(self, time):
-        has_time = self.time_bc is not None and self.time_bc.size > 1
-
-        if has_time:
-            tbc = self.time_bc
-            i0 = np.clip(np.searchsorted(tbc, time, side='right') - 1, 0, len(tbc) - 2)
-            i1 = i0 + 1
-            t0f = tbc[i0].astype('datetime64[ns]').astype(np.float64)
-            t1f = tbc[i1].astype('datetime64[ns]').astype(np.float64)
-            ttf = time.astype('datetime64[ns]').astype(np.float64)
-            denom = np.where(t1f > t0f, t1f - t0f, 1.0)
-            w1 = (ttf - t0f) / denom
-            below = time < tbc[0]
-            above = time > tbc[-1]
-            w1 = np.where(below, 0.0, w1)
-            w1 = np.where(above, 1.0, w1)
-            w0 = 1.0 - w1
-            needed = np.unique(np.concatenate([i0, i1]))
-            pos = {int(k): n for n, k in enumerate(needed)}
+        tw = self._time_weights(time)
 
         var_interp = {}
         for name in self.var:
-            if not self.c_grid or name not in ('U', 'V'):
-                lon_t = self.lon
-                lat_t = self.lat
-                mask_t = self.mask
-            elif name == 'U':
-                lon_t = np.zeros((self.lon.shape[0], self.lon.shape[1] + 1))
-                lat_t = np.zeros((self.lat.shape[0], self.lat.shape[1] + 1))
-                lon_t[:, 1:-1] = (self.lon[:, 1:] + self.lon[:, :-1]) / 2.
-                lon_t[:, 0] = self.lon[:, 0] - (self.lon[:, 1] - self.lon[:, 0]) / 2.
-                lon_t[:, -1] = self.lon[:, -1] + (self.lon[:, -1] - self.lon[:, -2]) / 2.
-                lat_t[:, 1:-1] = (self.lat[:, 1:] + self.lat[:, :-1]) / 2.
-                lat_t[:, 0] = self.lat[:, 0] - (self.lat[:, 1] - self.lat[:, 0]) / 2.
-                lat_t[:, -1] = self.lat[:, -1] + (self.lat[:, -1] - self.lat[:, -2]) / 2.
-                mask_t = np.zeros((self.mask.shape[0], self.mask.shape[1] + 1), dtype=bool)
-                mask_t[:, 1:-1] = self.mask[:, :-1] | self.mask[:, 1:]
-                mask_t[:, 0] = self.mask[:, 0]
-                mask_t[:, -1] = self.mask[:, -1]
-            else:
-                lon_t = np.zeros((self.lat.shape[0] + 1, self.lat.shape[1]))
-                lat_t = np.zeros((self.lat.shape[0] + 1, self.lat.shape[1]))
-                lon_t[1:-1, :] = (self.lon[1:, :] + self.lon[:-1, :]) / 2.
-                lon_t[0, :] = self.lon[0, :] - (self.lon[1, :] - self.lon[0, :]) / 2.
-                lon_t[-1, :] = self.lon[-1, :] + (self.lon[-1, :] - self.lon[-2, :]) / 2.
-                lat_t[1:-1, :] = (self.lat[1:, :] + self.lat[:-1, :]) / 2.
-                lat_t[0, :] = self.lat[0, :] - (self.lat[1, :] - self.lat[0, :]) / 2.
-                lat_t[-1, :] = self.lat[-1, :] + (self.lat[-1, :] - self.lat[-2, :]) / 2.
-                mask_t = np.zeros((self.mask.shape[0] + 1, self.mask.shape[1]), dtype=bool)
-                mask_t[1:-1, :] = self.mask[:-1, :] | self.mask[1:, :]
-                mask_t[0, :] = self.mask[0, :]
-                mask_t[-1, :] = self.mask[-1, :]
+            lon_t, lat_t, mask_t = self._targets(self._target_kind(name))
+            var_interp[name] = self._interp_source(name, lon_t, lat_t, mask_t, time, tw)
 
-            out_shape = lon_t.shape
-            x_flat = lon_t.T.ravel()
-            y_flat = lat_t.T.ravel()
-
-            if not has_time:
-                da = self.var[name]
-                src, x_source_axis, y_source_axis = self._prepare_source_2D(name, da)
-                grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis, src.T)
-                _slice = pyinterp.bivariate(grid_source, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
-                _slice[mask_t] = np.nan
-                var_interp[name] = np.repeat(_slice[np.newaxis, :, :], len(time), axis=0)
-                continue
-            
-            da = self.var[name]
-            src, x_source_axis, y_source_axis = self._prepare_source_3D(name, da, needed)
-
-            # Land/no-data masks are normally invariant through time.
-            # Reuse one nearest-neighbour index map for the entire stack,
-            # instead of solving the same Gauss-Seidel fill independently for
-            # every date.  Model-specific set_bc still applies its established
-            # target-grid land/coast handling afterwards.
-            filled = _fill_nan_nearest(src)
-
-            nt_out = len(time)
-            n_needed = src.shape[0]
-            result = np.empty((nt_out,) + out_shape, dtype=np.float64)
-
-            if nt_out > n_needed:
-                spatial = np.empty((n_needed,) + out_shape, dtype=np.float64)
-                for k in range(n_needed):
-                    g2 = pyinterp.Grid2D(x_source_axis, y_source_axis, np.ascontiguousarray(filled[k].T))
-                    spatial[k] = pyinterp.bivariate(g2, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
-                for t in range(nt_out):
-                    k0 = pos[int(i0[t])]
-                    k1 = pos[int(i1[t])]
-                    if k0 == k1 or w1[t] == 0.0:
-                        result[t] = spatial[k0]
-                    elif w1[t] == 1.0:
-                        result[t] = spatial[k1]
-                    else:
-                        result[t] = w0[t] * spatial[k0] + w1[t] * spatial[k1]
-                    result[t][mask_t] = np.nan
-            else:
-                for t in range(nt_out):
-                    k0 = pos[int(i0[t])]
-                    k1 = pos[int(i1[t])]
-                    if k0 == k1 or w1[t] == 0.0:
-                        blend = filled[k0]
-                    elif w1[t] == 1.0:
-                        blend = filled[k1]
-                    else:
-                        blend = w0[t] * filled[k0] + w1[t] * filled[k1]
-                    g2 = pyinterp.Grid2D(x_source_axis, y_source_axis, np.ascontiguousarray(blend.T))
-                    interp = pyinterp.bivariate(g2, x_flat, y_flat, bounds_error=False).reshape(out_shape[::-1]).T
-                    interp[mask_t] = np.nan
-                    result[t] = interp
-
-            var_interp[name] = result
+        # A source on 1-D lon/lat axes gives eastward (U) and northward (V)
+        # velocities. On a rotated model grid (GRID_PROJ) convert them to
+        # grid-relative components where the model uses them:
+        #   u_grid =  E cos(angle) + N sin(angle)   (on u-faces, or h points)
+        #   v_grid = -E sin(angle) + N cos(angle)   (on v-faces, or h points)
+        # Both E and N are therefore needed at each target location.
+        if self.angle is not None and np.any(self.angle != 0):
+            has_u, has_v = 'U' in self.var, 'V' in self.var
+            if has_u != has_v:
+                raise ValueError(
+                    'Boundary velocities on a rotated grid need both U and V in the '
+                    'same boundary-condition source to be rotated to the grid axes.')
+            if has_u and has_v:
+                E_u, N_v = var_interp['U'], var_interp['V']
+                kind_u, kind_v = self._target_kind('U'), self._target_kind('V')
+                if kind_u == 'h':      # A-grid: both components already co-located
+                    N_u, E_v = N_v, E_u
+                else:
+                    N_u = self._interp_source('V', *self._targets(kind_u), time, tw)
+                    E_v = self._interp_source('U', *self._targets(kind_v), time, tw)
+                th_u, th_v = self._target_angle(kind_u), self._target_angle(kind_v)
+                var_interp['U'] = E_u * np.cos(th_u) + N_u * np.sin(th_u)
+                var_interp['V'] = -E_v * np.sin(th_v) + N_v * np.cos(th_v)
 
         return var_interp
 
@@ -1385,23 +1433,24 @@ class Model_qg1l(M):
                 if self.init_from_bc[name] and t0 in self.bc[name]:
                     State.setvar(self.bc[name][t0], self.name_var[name])
         elif self.init_from_bc:
-            # Boundary-condition times are generally stored on the model time
-            # axis (seconds since the experiment start), and may not contain
-            # the exact value passed to ``init``.  Use the same nearest-time
-            # selection as the prognostic BC application instead of silently
-            # leaving the state at its zero initial value.
-            try:
-                u0, v0, ssh0 = self._apply_bc(t0, t0 + self.dt)
-                State.setvar(u0, self.name_var['U'])
-                State.setvar(v0, self.name_var['V'])
-                State.setvar(ssh0, self.name_var['SSH'])
-                print('MOD_QGSW initialization: boundary conditions applied.')
-            except (KeyError, TypeError, ValueError):
-                # Keep the historical zero-initialisation fallback when no
-                # usable BC field is available.
-                print('MOD_QGSW initialization: no usable boundary condition; using zeros.')
+            # QG1L state variables are SSH (+ tracers): copy each BC field into
+            # the state. BC times are stored on the model time axis (seconds
+            # since the experiment start) and may not contain t0 exactly, so
+            # use the nearest BC time, as _apply_bc does.
+            applied = []
+            for name in self.name_var:
+                if name in self.bc and len(self.bc[name]) > 0:
+                    bc_times = np.asarray(list(self.bc[name].keys()))
+                    t_near = bc_times[np.argmin(np.abs(bc_times - t0))]
+                    State.setvar(np.array(self.bc[name][t_near]), self.name_var[name])
+                    applied.append(name)
+            if applied:
+                print(f'MOD_QG1L initialization: boundary conditions applied ({", ".join(applied)}).')
+            else:
+                print('MOD_QG1L initialization: no boundary condition set '
+                      '(was Model.set_bc called?); using zeros.')
         self._set_land_nan(State)
-    
+
     def save_output(self,State,present_date,name_var=None,t=None):
 
         State0 = State.copy()
@@ -3212,10 +3261,10 @@ class Model_qgsw(M):
                 ds = ds.assign_coords({name_lon:((name_lon, (lon.data + 180) % 360 - 180))})
             ds = ds.sortby(name_lon)    
 
-            mdt = grid.interp2d(ds,
-                                   config.MOD.name_var_mdt,
-                                   State.lon,
-                                   State.lat)
+            mdt_interp = getattr(config.MOD, 'mdt_interp', None) or 'cubic'
+            mdt = self._interp_mdt_field(ds, config.MOD.name_var_mdt,
+                                         config.MOD.name_var_mdt['var'],
+                                         State.lon, State.lat, mdt_interp)
 
             # Honour the model mask on the h-grid first: griddata may extrapolate
             # non-NaN values onto land cells, and near-coast ocean cells can be
@@ -3227,39 +3276,18 @@ class Model_qgsw(M):
             mdt = _fill_nan_nearest(mdt)
             # mdt is now smooth everywhere (land filled with nearest ocean value).
 
-            if 'var_u' in config.MOD.name_var_mdt and 'var_v' in config.MOD.name_var_mdt:
-                # Velocities are provided on the h-grid (ny, nx): apply the same
-                # mask/fill treatment, then stagger to the u/v grids using the
-                # same padding convention as f_on_u / f_on_v so that the stored
-                # arrays have shapes (ny, nx+1) and (ny+1, nx) respectively.
-                _name_vars_u = {
-                    'lon': config.MOD.name_var_mdt['lon'],
-                    'lat': config.MOD.name_var_mdt['lat'],
-                    'var': config.MOD.name_var_mdt['var_u'],
-                }
-                _name_vars_v = {
-                    'lon': config.MOD.name_var_mdt['lon'],
-                    'lat': config.MOD.name_var_mdt['lat'],
-                    'var': config.MOD.name_var_mdt['var_v'],
-                }
-                mdu = grid.interp2d(ds,
-                                   _name_vars_u,
-                                   State.lon,
-                                   State.lat)
-                mdv = grid.interp2d(ds,
-                                   _name_vars_v,
-                                   State.lon,
-                                   State.lat)
-                mdu[State.mask] = np.nan
-                mdu = _fill_nan_nearest(mdu)
-                mdv[State.mask] = np.nan
-                mdv = _fill_nan_nearest(mdv)
-                # Stagger h-grid → u-grid (ny, nx+1) and v-grid (ny+1, nx)
-                _pad = ((1, 0), (1, 0))
-                _mdu = np.pad(mdu, pad_width=_pad, mode='edge')
-                mdu = 0.5 * (_mdu[1:, :] + _mdu[:-1, :])   # (ny, nx+1)
-                _mdv = np.pad(mdv, pad_width=_pad, mode='edge')
-                mdv = 0.5 * (_mdv[:, 1:] + _mdv[:, :-1])   # (ny+1, nx)
+            has_u = bool(config.MOD.name_var_mdt.get('var_u'))
+            has_v = bool(config.MOD.name_var_mdt.get('var_v'))
+            if has_u != has_v:
+                raise ValueError("name_var_mdt: give both 'var_u' and 'var_v' "
+                                 "(mean eastward/northward currents), or neither")
+            if has_u:
+                # Mean currents read from the MDT file (eastward/northward,
+                # m/s), interpolated directly at the C-grid faces, u-faces
+                # (ny, nx+1) and v-faces (ny+1, nx), then rotated to the grid
+                # axes (non-trivial on rotated grids such as GRID_PROJ).
+                mdu, mdv = self._read_mean_currents(ds, config.MOD.name_var_mdt,
+                                                    State, mdt_interp)
             else:
                 # Derive geostrophic velocities from the smooth filled mdt
                 # (before zeroing land) so that no artificial MDT→0 step at the
@@ -4218,6 +4246,12 @@ class Model_qgsw(M):
 
         # Model functions initialization
         self.model_step = self.model.step
+        # Older sw.py versions do not accept ekman_drag_controls / g_prime;
+        # those arguments are then only forwarded when they carry a control.
+        import inspect
+        _step_params = inspect.signature(self.model.step).parameters
+        self._sw_step_extra_kwargs = all(
+            k in _step_params for k in ('ekman_drag_controls', 'g_prime'))
         self.model_step_tgl = self.model.step_tgl
         self.model_step_adj = self.model.step_adj
         
@@ -5603,6 +5637,113 @@ class Model_qgsw(M):
         taux, tauy = self._get_wind_stress(t_chunk)
         return u_b, v_b, h_b, c_b, taux, tauy
 
+    @staticmethod
+    def _interp_mdt_field(ds, name_var_mdt, name_var, lon_t, lat_t, method='cubic'):
+        """Interpolate a 2-D field of the MDT file at the points (lon_t, lat_t).
+
+        method='linear': tools.interp2d (griddata on Delaunay triangles).
+        method='cubic' : bicubic spline on the source lon/lat axes. Its first
+            derivatives are continuous, so it does not imprint the source
+            grid lines (kinks every source cell, seen as stripes on a finer
+            or rotated model grid) on fields the model differentiates. Land
+            (NaN) in the source is first filled with the nearest valid value.
+            Needs 1-D, regularly ordered lon/lat axes; falls back to 'linear'
+            otherwise.
+        """
+        names = {'lon': name_var_mdt['lon'], 'lat': name_var_mdt['lat'],
+                 'var': name_var}
+        if method not in ('cubic', 'linear'):
+            raise ValueError(f"mdt_interp must be 'cubic' or 'linear', got {method!r}")
+        lon_t = np.asarray(lon_t, dtype=float)
+        lat_t = np.asarray(lat_t, dtype=float)
+        if method == 'linear':
+            return grid.interp2d(ds, names, lon_t, lat_t)
+
+        from scipy.interpolate import RectBivariateSpline
+        da = ds[name_var].squeeze()
+        lon_s = np.asarray(ds[names['lon']].values, dtype=float)
+        lat_s = np.asarray(ds[names['lat']].values, dtype=float)
+        if (lon_s.ndim != 1 or lat_s.ndim != 1 or da.ndim != 2
+                or set(da.dims) != {ds[names['lon']].dims[0], ds[names['lat']].dims[0]}):
+            print(f"Warning: mdt_interp='cubic' needs 1-D lon/lat axes for "
+                  f"{name_var!r}; using linear interpolation.")
+            return grid.interp2d(ds, names, lon_t, lat_t)
+        da = da.transpose(ds[names['lat']].dims[0], ds[names['lon']].dims[0])
+        ilat, ilon = np.argsort(lat_s), np.argsort(lon_s)
+        lat_s, lon_s = lat_s[ilat], lon_s[ilon]
+        if np.any(np.diff(lat_s) <= 0) or np.any(np.diff(lon_s) <= 0):
+            print(f"Warning: repeated lon/lat values for {name_var!r}; "
+                  "using linear interpolation.")
+            return grid.interp2d(ds, names, lon_t, lat_t)
+        # Crop around the target (a few source cells of margin for the spline)
+        m = 4
+        jl = np.searchsorted(lat_s, np.nanmin(lat_t)) - m
+        jh = np.searchsorted(lat_s, np.nanmax(lat_t)) + m
+        il = np.searchsorted(lon_s, np.nanmin(lon_t)) - m
+        ih = np.searchsorted(lon_s, np.nanmax(lon_t)) + m
+        jl, il = max(jl, 0), max(il, 0)
+        jh, ih = min(jh, lat_s.size), min(ih, lon_s.size)
+        if jh - jl < 4 or ih - il < 4:
+            print(f"Warning: too few source points for a cubic spline of "
+                  f"{name_var!r}; using linear interpolation.")
+            return grid.interp2d(ds, names, lon_t, lat_t)
+        values = np.asarray(da.values, dtype=float)[ilat][:, ilon][jl:jh, il:ih]
+        lat_s, lon_s = lat_s[jl:jh], lon_s[il:ih]
+        if not np.any(np.isfinite(values)):
+            raise ValueError(f'No finite values of {name_var!r} around the model domain')
+        values = _fill_nan_nearest(values)
+        spline = RectBivariateSpline(lat_s, lon_s, values, kx=3, ky=3)
+        # Outside the source axes, evaluate at the nearest edge (no extrapolation)
+        out = spline(np.clip(lat_t, lat_s[0], lat_s[-1]),
+                     np.clip(lon_t, lon_s[0], lon_s[-1]), grid=False)
+        return np.asarray(out, dtype=float).reshape(lat_t.shape)
+
+    @staticmethod
+    def _read_mean_currents(ds, name_var_mdt, State, method='cubic'):
+        """Mean currents from the MDT file on the C-grid faces, grid-relative.
+
+        The file variables ``name_var_mdt['var_u']`` / ``['var_v']`` are
+        eastward / northward velocities (m/s) on a lon/lat grid. Both are
+        interpolated at the u-faces (ny, nx+1) and at the v-faces (ny+1, nx),
+        then rotated by the grid angle (rad, from east to the grid x axis):
+            u = E cos(a) + N sin(a),    v = -E sin(a) + N cos(a).
+        Returns (mdu, mdv) in the State layout (y, x). Land faces are left
+        to the caller (zeroed with the h-mask afterwards).
+        """
+        def faces(a, axis):
+            # Mid-points between h points along `axis`, linear extrapolation
+            # half a cell beyond the first/last h point.
+            a = np.moveaxis(np.asarray(a, dtype=float), axis, 0)
+            out = np.concatenate([1.5 * a[:1] - 0.5 * a[1:2],
+                                  0.5 * (a[1:] + a[:-1]),
+                                  1.5 * a[-1:] - 0.5 * a[-2:-1]], axis=0)
+            return np.moveaxis(out, 0, axis)
+
+        angle = getattr(State, 'angle', None)
+        if angle is None:
+            angle = np.zeros_like(State.lon, dtype=float)
+        z = np.exp(1j * np.asarray(angle, dtype=float))
+
+        out = []
+        for axis in (1, 0):                 # axis 1: u-faces, axis 0: v-faces
+            lon_f = faces(State.lon, axis)
+            lat_f = faces(State.lat, axis)
+            # Angle on the faces: mean on the unit circle, edges copied
+            z_f = np.moveaxis(z, axis, 0)
+            z_f = np.concatenate([z_f[:1], 0.5 * (z_f[1:] + z_f[:-1]), z_f[-1:]], axis=0)
+            th = np.angle(np.moveaxis(z_f, 0, axis))
+            comp = {}
+            for key in ('var_u', 'var_v'):
+                # Points without valid data (land) get the nearest valid value
+                comp[key] = Model_qgsw._interp_mdt_field(
+                    ds, name_var_mdt, name_var_mdt[key], lon_f, lat_f, method)
+            E, N = comp['var_u'], comp['var_v']
+            if axis == 1:
+                out.append(E * np.cos(th) + N * np.sin(th))
+            else:
+                out.append(-E * np.sin(th) + N * np.cos(th))
+        return out[0], out[1]
+
     def ssh2uv(self, ssh):
         """Geostrophic SSH → (u, v) model."""
         _ssh = np.where(np.isnan(ssh), 0.0, ssh)
@@ -5825,14 +5966,26 @@ class Model_qgsw(M):
         else:
             height_scale = None
 
+        if self._sw_step_extra_kwargs:
+            extra_kwargs = dict(ekman_drag_controls=ekman_drag_controls,
+                                g_prime=g_prime_model)
+        elif (ekman_drag_controls is not None or g_prime_modal is not None
+              or g_prime_control is not None):
+            raise NotImplementedError(
+                'This configuration controls g_prime or Ekman drag, but the '
+                'installed models/model_qgsw/sw.py does not support it '
+                '(SW.step has no ekman_drag_controls/g_prime arguments).')
+        else:
+            extra_kwargs = {}
+
         u1, v1, h1 = self.model_step(
             u, v, h, H=H_model, nstep=nstep,
             u_b=u_b_sw, v_b=v_b_sw, h_b=h_b_sw,
             Fu=Fu_sw, Fv=Fv_sw, Fh=Fh_sw,
             taux=_taux, tauy=_tauy,
             h_wind=h_wind_model,
-            wind_strength=wind_strength, ekman_drag_controls=ekman_drag_controls,
-            g_prime=g_prime_model,
+            wind_strength=wind_strength,
+            **extra_kwargs,
         )
 
         if height_scale is not None:

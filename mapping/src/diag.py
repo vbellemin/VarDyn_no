@@ -9,7 +9,9 @@ import glob
 import numpy as np
 import xarray as xr
 import netCDF4 as nc
-import pyinterp 
+import pyinterp
+from pyinterp.geometry.geographic import MultiPoint, Spheroid
+from pyinterp.geometry.geographic import algorithms as geo_algorithms
 from scipy.interpolate import griddata
 import logging
 import scipy
@@ -149,6 +151,15 @@ def Diag(config,State,verbose=1):
         return Diag_ose(config,State)
     else:
         sys.exit(config.DIAG.super + ' not implemented yet')
+
+
+def _binning_push(binning, x, y, z):
+    """Push samples into a pyinterp Binning2D (needs flat float64 arrays)."""
+    binning.push(np.asarray(x, dtype=np.float64).ravel(),
+                 np.asarray(y, dtype=np.float64).ravel(),
+                 np.asarray(z, dtype=np.float64).ravel(),
+                 simple=True)
+
 
 class Diag_osse():
 
@@ -415,22 +426,22 @@ That could be due to non regular grid or bad written netcdf file')
     def _regrid_geo(self, lon, lat, time, var, remove_NaN=True):
 
         # Define source grid
-        x_source_axis = pyinterp.Axis(lon, is_circle=False)
+        x_source_axis = pyinterp.Axis(lon)
         y_source_axis = pyinterp.Axis(lat)
         if time is not None:
             z_source_axis = pyinterp.TemporalAxis(time)
-        ssh_source = var.T
-        if time is not None:    
-            grid_source = pyinterp.Grid3D(x_source_axis, y_source_axis, z_source_axis, ssh_source.data)
+        ssh_source = np.asarray(var.T)
+        if time is not None:
+            grid_source = pyinterp.Grid3D(x_source_axis, y_source_axis, z_source_axis, ssh_source)
         else:
-            grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis, ssh_source.data)
+            grid_source = pyinterp.Grid2D(x_source_axis, y_source_axis, ssh_source)
         
         # Define target grid
         if time is not None:    
             mx_target, my_target, mz_target = np.meshgrid(
                 self.ref[self.name_ref_lon][:].values.flatten(),
                 self.ref[self.name_ref_lat][:].values.flatten(),
-                z_source_axis.safe_cast(np.ascontiguousarray(self.ref[self.name_ref_time][:].values)),
+                z_source_axis.cast_to_temporal_axis(np.ascontiguousarray(self.ref[self.name_ref_time][:].values)),
                 indexing="ij")
         else:
             mx_target, my_target = np.meshgrid(
@@ -483,22 +494,25 @@ That could be due to non regular grid or bad written netcdf file')
     def _regrid_unstructured(self, lon, lat, time, var):
         
         # Spatial interpolation 
-        mesh = pyinterp.RTree()
         lon_target = self.ref[self.name_ref_lon].values
         lat_target = self.ref[self.name_ref_lat].values
         if len(lon_target.shape)==1:
             lon_target, lat_target = np.meshgrid(lon_target, lat_target)
-        lons = lon.ravel()
-        lats = lat.ravel()
+        lons = np.asarray(lon, dtype=np.float64).ravel()
+        lats = np.asarray(lat, dtype=np.float64).ravel()
+        coords_target = np.vstack((lon_target.ravel(), lat_target.ravel())).T.astype(np.float64)
         var_regridded = np.zeros((time.size,lat_target.shape[0],lon_target.shape[1]))
         for i in range(time.size):
-            data = var[i].data.ravel()
+            data = np.asarray(var[i].data, dtype=np.float64).ravel()
             mask = np.isnan(lons) + np.isnan(lats) + np.isnan(data)
             data = data[~mask]
+            # (lon, lat) on WGS84, converted to ECEF internally
+            mesh = pyinterp.RTree3D(spheroid=Spheroid())
             mesh.packing(np.vstack((lons[~mask], lats[~mask])).T, data)
-            idw, _ = mesh.window_function(
-                np.vstack((lon_target.ravel(), lat_target.ravel())).T,
-                within=False,  # Extrapolation is forbidden
+            idw, _ = pyinterp.window_function(
+                mesh,
+                coords_target,
+                boundary_check='none',  # same as the former within=False
                 k=11,
                 wf='parzen',
                 num_threads=0)
@@ -1080,10 +1094,12 @@ class Diag_ose():
             else:
                 _lon = _ref[self.name_ref_lon][:].values
                 _lat = _ref[self.name_ref_lat][:].values
-            delta_x.append(0.001*np.median(pyinterp.geodetic.coordinate_distances(_lon[:-1],
-                                                                _lat[:-1],
-                                                                _lon[1:],
-                                                                _lat[1:])))
+            _lon = np.asarray(_lon, dtype=np.float64)
+            _lat = np.asarray(_lat, dtype=np.float64)
+            delta_x.append(0.001*np.median(geo_algorithms.for_each_point_pairwise_distance(
+                MultiPoint(_lon[:-1], _lat[:-1]),
+                MultiPoint(_lon[1:], _lat[1:]),
+                strategy=geo_algorithms.THOMAS)))
             # Add MDT to reference data
             if config.DIAG.add_mdt_to_ref:
                 finterpmdt = read_auxdata(config.DIAG.path_mdt,config.DIAG.name_var_mdt,State.lon_unit)
@@ -1212,11 +1228,11 @@ That could be due to non regular grid or bad written netcdf file')
     def _regrid_geo(self, data, name_time, name_lat, name_lon):
 
         # Define source grid
-        x_source_axis = pyinterp.Axis(data[name_lon].values, is_circle=False)
+        x_source_axis = pyinterp.Axis(data[name_lon].values)
         y_source_axis = pyinterp.Axis(data[name_lat].values)
         z_source_axis = pyinterp.TemporalAxis(data[name_time].values)
-        var_source = data.transpose(name_lon,name_lat,name_time) 
-        grid_source = pyinterp.Grid3D(x_source_axis, y_source_axis, z_source_axis, var_source.data)
+        var_source = data.transpose(name_lon,name_lat,name_time)
+        grid_source = pyinterp.Grid3D(x_source_axis, y_source_axis, z_source_axis, np.asarray(var_source.data))
 
         exp_regridded = []
         for _ref in self.ref:
@@ -1236,7 +1252,7 @@ That could be due to non regular grid or bad written netcdf file')
             var_interp = pyinterp.trivariate(grid_source,
                                             lon_ref, 
                                             lat_ref,
-                                            z_source_axis.safe_cast(time_ref),
+                                            z_source_axis.cast_to_temporal_axis(time_ref),
                                             bounds_error=False).reshape(_ref[self.name_ref_lon].shape)
 
             # Save to dataset
@@ -1265,18 +1281,21 @@ That could be due to non regular grid or bad written netcdf file')
         lon_target, lat_target = np.meshgrid(lon1d, lat1d)
         
         # Spatial interpolation 
-        mesh = pyinterp.RTree()
-        lons = lon.ravel()
-        lats = lat.ravel()
+        lons = np.asarray(lon, dtype=np.float64).ravel()
+        lats = np.asarray(lat, dtype=np.float64).ravel()
+        coords_target = np.vstack((lon_target.ravel(), lat_target.ravel())).T.astype(np.float64)
         var_regridded = np.zeros((time.size,lat_target.shape[0],lon_target.shape[1]))
         for i in range(time.size):
-            _data = data[i].data.ravel()
+            _data = np.asarray(data[i].data, dtype=np.float64).ravel()
             mask = np.isnan(lons) + np.isnan(lats) + np.isnan(_data)
             _data = _data[~mask]
+            # (lon, lat) on WGS84, converted to ECEF internally
+            mesh = pyinterp.RTree3D(spheroid=Spheroid())
             mesh.packing(np.vstack((lons[~mask], lats[~mask])).T, _data)
-            idw, _ = mesh.window_function(
-                np.vstack((lon_target.ravel(), lat_target.ravel())).T,
-                within=False,  # Extrapolation is forbidden
+            idw, _ = pyinterp.window_function(
+                mesh,
+                coords_target,
+                boundary_check='none',  # same as the former within=False
                 k=11,
                 wf='parzen',
                 num_threads=0)
@@ -1335,50 +1354,50 @@ That could be due to non regular grid or bad written netcdf file')
         ##########################
             
         binning = pyinterp.Binning2D(
-        pyinterp.Axis(np.arange(self.lon_min, self.lon_max, self.bin_lon_step), is_circle=True),
+        pyinterp.Axis(np.arange(self.lon_min, self.lon_max, self.bin_lon_step), period=360.0),
         pyinterp.Axis(np.arange(self.lat_min, self.lat_max + self.bin_lat_step, self.bin_lat_step)))
 
         output_filename_xy = f'{self.dir_output}/rmse_xy.nc'
         ncfile = netCDF4.Dataset(output_filename_xy,'w')
 
         # binning alongtrack
-        binning.push(lon_alongtrack, lat_alongtrack, var_alongtrack, simple=True)
+        _binning_push(binning, lon_alongtrack, lat_alongtrack, var_alongtrack)
         self._write_stat(ncfile, 'alongtrack', binning)
         binning.clear()
 
         # binning map interp
-        binning.push(lon_alongtrack, lat_alongtrack, var_exp_interp, simple=True)
+        _binning_push(binning, lon_alongtrack, lat_alongtrack, var_exp_interp)
         self._write_stat(ncfile, 'experiment', binning)
         binning.clear()
 
         if self.compare_to_baseline:
-            binning.push(lon_alongtrack, lat_alongtrack, var_bas_interp, simple=True)
+            _binning_push(binning, lon_alongtrack, lat_alongtrack, var_bas_interp)
             self._write_stat(ncfile, 'baseline', binning)
             binning.clear()
 
         # binning diff sla-msla
-        binning.push(lon_alongtrack, lat_alongtrack, var_alongtrack - var_exp_interp, simple=True)
+        _binning_push(binning, lon_alongtrack, lat_alongtrack, var_alongtrack - var_exp_interp)
         self._write_stat(ncfile, 'diff_exp', binning)
         binning.clear()
 
         if self.compare_to_baseline:
-            binning.push(lon_alongtrack, lat_alongtrack, var_alongtrack - var_bas_interp, simple=True)
+            _binning_push(binning, lon_alongtrack, lat_alongtrack, var_alongtrack - var_bas_interp)
             self._write_stat(ncfile, 'diff_bas', binning)
             binning.clear()
 
         # add rmse
         diff2 = (var_alongtrack - var_exp_interp)**2
-        binning.push(lon_alongtrack, lat_alongtrack, diff2, simple=True)
-        var = ncfile.groups['diff_exp'].createVariable('rmse', binning.variable('mean').dtype, ('lat','lon'), zlib=True)
-        var[:, :] = np.sqrt(binning.variable('mean')).T  
-        rmse_xy_exp = np.sqrt(binning.variable('mean')).T
+        _binning_push(binning, lon_alongtrack, lat_alongtrack, diff2)
+        var = ncfile.groups['diff_exp'].createVariable('rmse', binning.mean().dtype, ('lat','lon'), zlib=True)
+        var[:, :] = np.sqrt(binning.mean()).T  
+        rmse_xy_exp = np.sqrt(binning.mean()).T
 
         if self.compare_to_baseline:
             diff2 = (var_alongtrack - var_bas_interp)**2
-            binning.push(lon_alongtrack, lat_alongtrack, diff2, simple=True)
-            var = ncfile.groups['diff_bas'].createVariable('rmse', binning.variable('mean').dtype, ('lat','lon'), zlib=True)
-            var[:, :] = np.sqrt(binning.variable('mean')).T  
-            rmse_xy_bas = np.sqrt(binning.variable('mean')).T
+            _binning_push(binning, lon_alongtrack, lat_alongtrack, diff2)
+            var = ncfile.groups['diff_bas'].createVariable('rmse', binning.mean().dtype, ('lat','lon'), zlib=True)
+            var[:, :] = np.sqrt(binning.mean()).T  
+            rmse_xy_bas = np.sqrt(binning.mean()).T
 
 
         ncfile.close()
@@ -1633,15 +1652,15 @@ That could be due to non regular grid or bad written netcdf file')
             ax1.legend()
             ax1.set_xticklabels(ax1.get_xticklabels(), rotation=45)
 
-            im2 = ax2.pcolormesh(binning.x, binning.y, rmse_xy_exp,cmap='Reds',vmin=np.nanmin(rmse_xy_exp),vmax=np.nanmax(rmse_xy_exp))
+            im2 = ax2.pcolormesh(np.asarray(binning.x), np.asarray(binning.y), rmse_xy_exp,cmap='Reds',vmin=np.nanmin(rmse_xy_exp),vmax=np.nanmax(rmse_xy_exp))
 
             if self.compare_to_baseline:
-                ax3.pcolormesh(binning.x, binning.y, rmse_xy_bas,cmap='Reds',vmin=np.nanmin(rmse_xy_exp),vmax=np.nanmax(rmse_xy_exp))
+                ax3.pcolormesh(np.asarray(binning.x), np.asarray(binning.y), rmse_xy_bas,cmap='Reds',vmin=np.nanmin(rmse_xy_exp),vmax=np.nanmax(rmse_xy_exp))
                 plt.colorbar(im2,ax=[ax2,ax3])
                 ax3.set_title('baseline')
                 ax2.set_title('experiment')
                 
-                im = ax4.pcolormesh(binning.x, binning.y, 100*(rmse_xy_exp**2-rmse_xy_bas**2)/rmse_xy_bas**2,vmin=-50,vmax=50,cmap='RdBu_r')
+                im = ax4.pcolormesh(np.asarray(binning.x), np.asarray(binning.y), 100*(rmse_xy_exp**2-rmse_xy_bas**2)/rmse_xy_bas**2,vmin=-50,vmax=50,cmap='RdBu_r')
                 ax4.set_title('Improvement experiment/baseline')
                 plt.colorbar(im,ax=ax4)
             else:
@@ -1654,19 +1673,19 @@ That could be due to non regular grid or bad written netcdf file')
     def _write_stat(self, nc, group_name, binning):
     
         grp = nc.createGroup(group_name)
-        grp.createDimension('lon', len(binning.x))
-        grp.createDimension('lat', len(binning.y))
+        grp.createDimension('lon', len(np.asarray(binning.x)))
+        grp.createDimension('lat', len(np.asarray(binning.y)))
         
         longitude = grp.createVariable('lon', 'f4', 'lon', zlib=True)
-        longitude[:] = binning.x
+        longitude[:] = np.asarray(binning.x)
         latitude = grp.createVariable('lat', 'f4', 'lat', zlib=True)
-        latitude[:] = binning.y
+        latitude[:] = np.asarray(binning.y)
         
         stats = ['min', 'max', 'sum', 'sum_of_weights', 'variance', 'mean', 'count', 'kurtosis', 'skewness']
         for variable in stats:
             
-            var = grp.createVariable(variable, binning.variable(variable).dtype, ('lat','lon'), zlib=True)
-            var[:, :] = binning.variable(variable).T 
+            var = grp.createVariable(variable, getattr(binning, variable)().dtype, ('lat','lon'), zlib=True)
+            var[:, :] = getattr(binning, variable)().T 
         
     def psd_based_scores(self, threshold=0.5, plot=True):
 

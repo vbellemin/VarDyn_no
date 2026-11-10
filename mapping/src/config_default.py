@@ -142,7 +142,63 @@ GRID_CAR = dict(
 
 )
 
-# Restart from previous run 
+# Regular grid in the (x, y) coordinates of a map projection, e.g. the
+# NorKyst800 polar stereographic grid read from a NorKyst file, then cropped
+# and strided. Grid axes may be rotated with respect to east/north
+# (State.angle). See tools.build_proj_grid.
+GRID_PROJ = dict(
+
+    super = 'GRID_PROJ',
+
+    path_ref_grid = None,      # NetCDF file with 1D projected coordinates and a CF grid-mapping variable (e.g. a NorKyst800 file). If None, the reference grid is defined by proj/x0/y0/dx/dy/nx/ny below
+
+    name_x = 'X',              # Projected x coordinate in path_ref_grid (units read from its 'units' attribute: m or km)
+
+    name_y = 'Y',              # Projected y coordinate in path_ref_grid
+
+    name_grid_mapping = None,  # Grid-mapping variable in path_ref_grid; None = auto-detect (e.g. 'projection_stere' in NorKyst files)
+
+    proj = None,               # CRS (PROJ string, EPSG code or WKT). Overrides the grid mapping of path_ref_grid if both are set
+
+    x0 = None,                 # Without path_ref_grid: projected x of the first reference point (m)
+
+    y0 = None,                 # Without path_ref_grid: projected y of the first reference point (m)
+
+    dx = None,                 # Without path_ref_grid: reference spacing along x (m)
+
+    dy = None,                 # Without path_ref_grid: reference spacing along y (m)
+
+    nx = None,                 # Without path_ref_grid: number of reference points along x
+
+    ny = None,                 # Without path_ref_grid: number of reference points along y
+
+    i_range = None,            # Crop: (start, stop) index range along x on the reference grid (Python slice semantics; None = all)
+
+    j_range = None,            # Crop: (start, stop) index range along y on the reference grid
+
+    xy_box = None,             # Crop: (x_min, x_max, y_min, y_max) in projected metres
+
+    lonlat_box = None,         # Crop: (lon_min, lon_max, lat_min, lat_max); keeps the smallest index box containing all points inside. Several crops are intersected
+
+    stride = 1,                # Keep every stride-th reference point: int or (stride_x, stride_y). E.g. 3 on NorKyst800 gives a 2.4 km grid on NorKyst points
+
+    stride_offset = 0,         # Strided points are reference indices stride_offset + k*stride (int or pair), so different crops share the same points
+
+    name_mask_ref = None,      # Land mask variable in path_ref_grid: NaN-coded (e.g. 'zeta') or 0 = land (e.g. 'mask_rho'). None = no mask from the reference file
+
+    mask_coarsening = 'any',   # With stride > 1, a coarse point is land if 'any' / 'all' fine cells of its centred stride block are land, or if its own 'node' is land
+
+    name_lon_ref = 'lon',      # 2D longitude in path_ref_grid, used only to check the grid built from the CRS (max distance is printed)
+
+    name_lat_ref = 'lat',      # 2D latitude in path_ref_grid, used only for the same check
+
+    name_init_mask = None,     # Optional mask file on a regular lon/lat grid (as for GRID_GEO), combined with name_mask_ref
+
+    name_var_mask = {'lon':'','lat':'','var':''},
+
+)
+
+# Restart from previous run
 GRID_RESTART = dict(
 
     name_grid = 'restart',
@@ -471,7 +527,9 @@ MOD_QGSW = dict(
 
     path_mdt = None, # path of MDT
 
-    name_var_mdt = {'lon':'','lat':'','var':''}, # dictionary of MDT coordinates and variable {'lon':<name_lon>, 'lat':<name_lat>, 'var':<name_var>}
+    name_var_mdt = {'lon':'','lat':'','var':''}, # dictionary of MDT coordinates and variable {'lon':<name_lon>, 'lat':<name_lat>, 'var':<name_var>}. Optionally add 'var_u' and 'var_v' (mean eastward/northward currents in m/s, same file and grid): they are interpolated on the C-grid faces and rotated to the grid axes, instead of deriving mdu/mdv geostrophically from the MDT.
+
+    mdt_interp = 'cubic', # Interpolation of the MDT (and var_u/var_v) onto the model grid: 'cubic' (bicubic spline on the source lon/lat axes, continuous derivatives, no stripes from the source grid lines) or 'linear' (griddata, previous behaviour).
 
     dist_sponge_bc = None,
 

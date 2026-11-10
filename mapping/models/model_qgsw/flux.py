@@ -47,7 +47,7 @@ def flux(q, u,
         mask_6,
         ):
     # positive and negative velocities
-    u_pos = jnp.clip(u, a_min=0)
+    u_pos = jnp.maximum(u, 0)
     u_neg = u - u_pos
 
     # 2-points reconstruction
