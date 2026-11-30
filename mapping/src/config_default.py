@@ -490,6 +490,8 @@ MOD_QGSW = dict(
 
     cmax = None, # Maximum value of phase velocity to consider
 
+    c_interp = 'cubic', # Interpolation of the phase velocity field (filec_aux) onto the model grid: 'cubic' (bicubic spline) or 'linear' (griddata).
+
     H = None, # Reference layer depth [m]. With g_prime set, c is diagnosed; otherwise g_prime is diagnosed from c**2/H.
 
     constant_H = False, # if True and H is None (nl=1), use the spatial mean of c to derive a

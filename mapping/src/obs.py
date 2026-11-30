@@ -689,7 +689,82 @@ def _obs_l4(ds, dt_list, dict_obs, obs_name, obs_attr, dt_timestep, out_path, ou
     # Subsampling
     if obs_attr.subsampling is not None:
         ds = ds.isel({obs_attr.name_time:slice(None,None,obs_attr.subsampling)})
-    
+
+    if ds[obs_attr.name_lon].ndim == 2 or ds[obs_attr.name_lat].ndim == 2:
+        # Curvilinear grid (2D lon/lat, e.g. a ROMS model such as NorKyst800)
+        ds = _crop_l4_curvilinear(ds, dt_list, obs_attr, dt_timestep, lon_unit, bbox)
+    else:
+        ds = _crop_l4_regular(ds, obs_attr, lon_unit, bbox)
+
+    lon_obs = ds[obs_attr.name_lon].values
+    lat_obs = ds[obs_attr.name_lat].values
+    if len(lon_obs.shape)==1:
+        lon_obs,lat_obs = np.meshgrid(lon_obs,lat_obs)
+
+    _write_l4_fields(ds, dt_list, dict_obs, obs_name, obs_attr, dt_timestep,
+                     out_path, out_name, lon_obs, lat_obs)
+
+
+def _crop_l4_curvilinear(ds, dt_list, obs_attr, dt_timestep, lon_unit, bbox):
+    """Crop an L4 dataset on a curvilinear (2D lon/lat) grid before loading it.
+
+    Only the variables needed are kept, time is restricted to the
+    experiment period, and the grid is cropped in index space to the smallest
+    rectangle of (y, x) cells covering *bbox*.  No point is masked inside that
+    rectangle, so the observation operator gets a complete source grid around
+    the model domain.  Avoids ``ds.where(..., drop=True)``, which would read
+    the whole (possibly multi-GB) file into memory.
+    """
+    da_lon, da_lat = ds[obs_attr.name_lon], ds[obs_attr.name_lat]
+    if da_lon.ndim != 2 or da_lat.ndim != 2 or da_lon.dims != da_lat.dims:
+        raise ValueError(
+            f'L4 observation coordinates {obs_attr.name_lon} {da_lon.dims} and '
+            f'{obs_attr.name_lat} {da_lat.dims} must both be 1D or both be 2D '
+            'on the same dimensions')
+    dim_y, dim_x = da_lon.dims
+
+    # Keep only the needed variables
+    names = [obs_attr.name_var[name] for name in obs_attr.name_var]
+    if obs_attr.name_err is not None:
+        names += [obs_attr.name_err[name] for name in obs_attr.name_var
+                  if name in obs_attr.name_err]
+    ds = ds[list(dict.fromkeys(names))]
+
+    # Restrict time to the experiment period (+ half an assimilation window)
+    t0 = np.datetime64(min(dt_list) - dt_timestep / 2)
+    t1 = np.datetime64(max(dt_list) + dt_timestep / 2)
+    time = ds[obs_attr.name_time].values
+    ds = ds.isel({obs_attr.name_time: np.flatnonzero((time >= t0) & (time <= t1))})
+
+    # Convert longitude
+    lon = np.asarray(da_lon.values, dtype=np.float64)
+    lat = np.asarray(da_lat.values, dtype=np.float64)
+    if np.sign(np.nanmin(lon)) == -1 and lon_unit == '0_360':
+        lon = lon % 360
+    elif np.sign(np.nanmin(lon)) >= 0 and lon_unit == '-180_180':
+        lon = (lon + 180) % 360 - 180
+
+    # Crop in index space to the cells covering the bbox (+1 cell margin)
+    inside = ((bbox[0] <= lon) & (bbox[1] >= lon) &
+              (bbox[2] <= lat) & (bbox[3] >= lat))
+    if not inside.any():
+        raise ValueError(
+            f'L4 observations {obs_attr.path} do not cover the model domain')
+    rows = np.flatnonzero(inside.any(axis=1))
+    cols = np.flatnonzero(inside.any(axis=0))
+    j0, j1 = max(rows[0] - 1, 0), min(rows[-1] + 2, lon.shape[0])
+    i0, i1 = max(cols[0] - 1, 0), min(cols[-1] + 2, lon.shape[1])
+    ds = ds.isel({dim_y: slice(j0, j1), dim_x: slice(i0, i1)})
+    ds = ds.assign_coords({
+        obs_attr.name_lon: ((dim_y, dim_x), lon[j0:j1, i0:i1]),
+        obs_attr.name_lat: ((dim_y, dim_x), lat[j0:j1, i0:i1]),
+    })
+    return ds.load()
+
+
+def _crop_l4_regular(ds, obs_attr, lon_unit, bbox):
+    """Crop an L4 dataset on a regular (1D lon/lat) grid to *bbox*."""
+
     # Convert longitude
     if np.sign(ds[obs_attr.name_lon].data.min())==-1 and lon_unit=='0_360':
             ds = ds.assign_coords({obs_attr.name_lon:((obs_attr.name_lon, ds[obs_attr.name_lon].data % 360))})
@@ -700,14 +775,14 @@ def _obs_l4(ds, dt_list, dict_obs, obs_name, obs_attr, dt_timestep, out_path, ou
     # Select sub area
     lon_obs = ds[obs_attr.name_lon] 
     lat_obs = ds[obs_attr.name_lat]
-    ds = ds.where(((bbox[0]<=lon_obs) & (bbox[1]>=lon_obs) & 
+    ds = ds.where(((bbox[0]<=lon_obs) & (bbox[1]>=lon_obs) &
                   (bbox[2]<=lat_obs) & (bbox[3]>=lat_obs)).compute(), drop=True)
-    ds = ds.load()
+    return ds.load()
 
-    lon_obs = ds[obs_attr.name_lon].values
-    lat_obs = ds[obs_attr.name_lat].values
-    if len(lon_obs.shape)==1:
-        lon_obs,lat_obs = np.meshgrid(lon_obs,lat_obs)
+
+def _write_l4_fields(ds, dt_list, dict_obs, obs_name, obs_attr, dt_timestep,
+                     out_path, out_name, lon_obs, lat_obs):
+    """Write one L4 field per assimilation window and register it in *dict_obs*."""
 
     # Time loop
     count = 0

@@ -82,6 +82,42 @@ def _fill_nan_nearest(arr):
     return out
 
 
+class _LocalPlane:
+    """Orthographic projection (m) on the plane tangent to the Earth at the
+    centre of a set of lon/lat points.  Used to triangulate curvilinear
+    boundary-condition grids without longitude wrap-around issues; points on
+    the far hemisphere are mapped to NaN."""
+
+    R = 6371e3
+
+    def __init__(self, lon, lat):
+        p = self._xyz(lon, lat).reshape(3, -1)
+        c = np.nanmean(p, axis=1)
+        c /= np.linalg.norm(c)
+        lon0 = np.arctan2(c[1], c[0])
+        lat0 = np.arcsin(np.clip(c[2], -1., 1.))
+        self.c = c
+        self.e = np.array([-np.sin(lon0), np.cos(lon0), 0.])
+        self.n = np.array([-np.sin(lat0) * np.cos(lon0),
+                           -np.sin(lat0) * np.sin(lon0), np.cos(lat0)])
+
+    @staticmethod
+    def _xyz(lon, lat):
+        lon = np.deg2rad(np.asarray(lon, dtype=np.float64))
+        lat = np.deg2rad(np.asarray(lat, dtype=np.float64))
+        return np.stack([np.cos(lat) * np.cos(lon),
+                         np.cos(lat) * np.sin(lon), np.sin(lat)])
+
+    def __call__(self, lon, lat):
+        p = self._xyz(lon, lat)
+        x = self.R * np.tensordot(self.e, p, axes=1)
+        y = self.R * np.tensordot(self.n, p, axes=1)
+        far = np.tensordot(self.c, p, axes=1) <= 0.
+        x[far] = np.nan
+        y[far] = np.nan
+        return x, y
+
+
 class _MultiBcFields:
     """Merge several per-variable boundary-condition sources."""
 
@@ -143,11 +179,10 @@ class _BcFields:
                 ds = ds.assign_coords({config_bc.name_lon: (
                     (config_bc.name_lon,
                      (lon_src - lon_centre + 180) % 360 + lon_centre - 180))})
-            elif np.sign(ds[config_bc.name_lon].data.min()) == -1 and State.lon_unit == '0_360':
-                ds = ds.assign_coords({config_bc.name_lon: ((config_bc.name_lon, ds[config_bc.name_lon].data % 360))})
-            elif np.sign(ds[config_bc.name_lon].data.min()) >= 0 and State.lon_unit == '-180_180':
-                ds = ds.assign_coords({config_bc.name_lon: ((config_bc.name_lon, (ds[config_bc.name_lon].data + 180) % 360 - 180))})
-            ds = ds.sortby(ds[config_bc.name_lon])
+                ds = ds.sortby(ds[config_bc.name_lon])
+            # 2D (curvilinear) coordinates need no conversion: they are
+            # handled on a local tangent plane (see _LocalPlane), which is
+            # insensitive to the longitude convention.
         except Exception:
             print("Warning: can't convert longitude coordinates in " + config_bc.file)
 
@@ -182,6 +217,14 @@ class _BcFields:
                 config_bc.name_lat: slice(lat_min - 2 * dlat, lat_max + 2 * dlat),
             })
 
+        # Curvilinear source (2D lon/lat, e.g. a ROMS grid): unless it is the
+        # model grid itself, crop it in index space to the model footprint
+        # before loading, and interpolate it later by Delaunay triangulation.
+        self.curvilinear = False
+        self.exact_grid = False
+        if ds[config_bc.name_lon].ndim == 2 or ds[config_bc.name_lat].ndim == 2:
+            ds = self._setup_curvilinear(ds, config_bc)
+
         self.c_grid = getattr(config_bc, 'c_grid', False)
         self.name_lon_bc = config_bc.name_lon
         self.name_lat_bc = config_bc.name_lat
@@ -202,12 +245,177 @@ class _BcFields:
 
         if len(self.lon_bc.shape) == 1 and len(self.lat_bc.shape) == 1:
             var_interp = self._interp_3D(time)
-        elif len(self.lon_bc.shape) == 2 and len(self.lat_bc.shape) == 2 and np.all(self.lon_bc == self.lon) and np.all(self.lat_bc == self.lat):
+        elif self.exact_grid:
+            # Source already on the model grid: time interpolation only
             var_interp = self._interp_1D(time)
+        elif self.curvilinear:
+            var_interp = self._interp_3D(time)
         else:
-            sys.exit('Boundary conditions coordinates must be 1D, 2D. If 2D, they must match the model grid coordinates')
+            sys.exit('Boundary conditions coordinates must be both 1D or both 2D')
 
         return var_interp
+
+    # ------------------------------------------------------------------
+    # Curvilinear (2D lon/lat) sources
+    # ------------------------------------------------------------------
+    def _setup_curvilinear(self, ds, config_bc):
+        """Check a 2D-coordinate source and crop it to the model footprint."""
+        da_lon, da_lat = ds[config_bc.name_lon], ds[config_bc.name_lat]
+        if da_lon.ndim != 2 or da_lat.ndim != 2 or da_lon.dims != da_lat.dims:
+            raise ValueError(
+                f'Boundary-condition coordinates {config_bc.name_lon} '
+                f'{da_lon.dims} and {config_bc.name_lat} {da_lat.dims} must '
+                'both be 1D or both be 2D on the same dimensions')
+        self.curvilinear = True
+        self.dims_bc = da_lon.dims
+        lon_s = np.asarray(da_lon.values, dtype=np.float64)
+        lat_s = np.asarray(da_lat.values, dtype=np.float64)
+
+        # Same grid as the model: keep the time-only interpolation path
+        if lon_s.shape == self.lon.shape:
+            dlon = np.abs((lon_s - self.lon + 180.) % 360. - 180.)
+            if np.all(dlon < 1e-6) and np.all(np.abs(lat_s - self.lat) < 1e-6):
+                self.exact_grid = True
+                return ds
+
+        self._plane = _LocalPlane(self.lon, self.lat)
+        xs, ys = self._plane(lon_s, lat_s)
+
+        spacing = self._local_spacing(xs, ys)
+
+        # Model footprint (h points; C-grid faces lie half a model cell out)
+        xt, yt = self._plane(self.lon, self.lat)
+        tx = np.hypot(np.diff(xt, axis=1), np.diff(yt, axis=1))
+        ty = np.hypot(np.diff(xt, axis=0), np.diff(yt, axis=0))
+        margin_t = max(np.nanmax(tx) if tx.size else 0.,
+                       np.nanmax(ty) if ty.size else 0.)
+        dx_out = np.fmax(np.fmax(np.nanmin(xt) - xs, xs - np.nanmax(xt)), 0.)
+        dy_out = np.fmax(np.fmax(np.nanmin(yt) - ys, ys - np.nanmax(yt)), 0.)
+        inside = np.hypot(dx_out, dy_out) <= 2. * spacing + margin_t
+        inside &= np.isfinite(xs) & np.isfinite(ys)
+        if not inside.any():
+            raise ValueError(
+                f'Boundary-condition file {config_bc.file} does not cover '
+                'the model domain')
+        rows = np.flatnonzero(inside.any(axis=1))
+        cols = np.flatnonzero(inside.any(axis=0))
+        j0, j1 = max(rows[0] - 1, 0), min(rows[-1] + 2, xs.shape[0])
+        i0, i1 = max(cols[0] - 1, 0), min(cols[-1] + 2, xs.shape[1])
+        self._weights_cache = {}
+        return ds.isel({self.dims_bc[0]: slice(j0, j1),
+                        self.dims_bc[1]: slice(i0, i1)})
+
+    @staticmethod
+    def _local_spacing(xs, ys):
+        """Largest cell edge adjacent to each point of a 2D grid (plane coords)."""
+        ex = np.hypot(np.diff(xs, axis=1), np.diff(ys, axis=1))
+        ey = np.hypot(np.diff(xs, axis=0), np.diff(ys, axis=0))
+        spacing = np.zeros(xs.shape)
+        spacing[:, :-1] = np.fmax(spacing[:, :-1], ex)
+        spacing[:, 1:] = np.fmax(spacing[:, 1:], ex)
+        spacing[:-1, :] = np.fmax(spacing[:-1, :], ey)
+        spacing[1:, :] = np.fmax(spacing[1:, :], ey)
+        return spacing
+
+    def _curvilinear_weights(self, lon_t, lat_t, mask_t):
+        """Barycentric (linear) weights of the target points in the
+        Delaunay triangulation of the source points, cached per target grid."""
+        key = (lon_t.shape, hash(np.ascontiguousarray(lon_t).tobytes()),
+               hash(np.ascontiguousarray(lat_t).tobytes()))
+        if key in self._weights_cache:
+            return self._weights_cache[key]
+        from scipy.spatial import Delaunay
+
+        xs2, ys2 = self._plane(self.lon_bc, self.lat_bc)
+        spacing = self._local_spacing(xs2, ys2).ravel()
+        xs, ys = xs2.ravel(), ys2.ravel()
+        valid = np.flatnonzero(np.isfinite(xs) & np.isfinite(ys))
+        tri = Delaunay(np.column_stack([xs[valid], ys[valid]]))
+
+        xt, yt = self._plane(lon_t, lat_t)
+        pts = np.column_stack([xt.ravel(), yt.ravel()])
+        finite = np.all(np.isfinite(pts), axis=1)
+        simplex = np.full(pts.shape[0], -1, dtype=np.int64)
+        simplex[finite] = tri.find_simplex(pts[finite])
+        outside = simplex < 0
+        s = np.where(outside, 0, simplex)
+        T = tri.transform[s]
+        b = np.einsum('ijk,ik->ij', T[:, :2, :], pts - T[:, 2, :])
+        w = np.column_stack([b, 1. - b.sum(axis=1)])
+        idx = valid[tri.simplices[s]]
+        w[outside] = 0.
+        idx[outside] = 0
+
+        # Points just outside the triangulation (on the source grid edge up
+        # to round-off, or C-grid faces half a cell beyond it): take the
+        # nearest source value if it is within one local source cell.
+        if outside.any():
+            from scipy.spatial import cKDTree
+            out_pts = np.flatnonzero(outside & finite)
+            if out_pts.size:
+                dist, near = cKDTree(tri.points).query(pts[out_pts])
+                near = valid[near]
+                ok = dist <= spacing[near]
+                out_pts, near = out_pts[ok], near[ok]
+                idx[out_pts, 0] = near
+                w[out_pts, 0] = 1.
+                outside[out_pts] = False
+
+        ocean_out = outside & ~np.asarray(mask_t, dtype=bool).ravel() \
+            if mask_t is not None else outside
+        if ocean_out.any():
+            warnings.warn(
+                f'{int(ocean_out.sum())} model ocean points lie outside the '
+                'boundary-condition grid; they are set to NaN')
+
+        weights = dict(idx=idx, w=w, outside=outside, shape=lon_t.shape)
+        self._weights_cache[key] = weights
+        return weights
+
+    def _prepare_source_curvilinear(self, name, da, needed):
+        """Source values as (n_time, ny_src, nx_src), NaNs filled."""
+        if self.name_time_bc is not None and self.name_time_bc in da.dims:
+            da = da.isel({self.name_time_bc: needed if needed is not None else [0]})
+        extra = [d for d in da.dims
+                 if d not in self.dims_bc and d != self.name_time_bc]
+        if extra:
+            da = da.squeeze(extra, drop=True)
+        if self.name_time_bc in da.dims:
+            da = da.transpose(self.name_time_bc, *self.dims_bc)
+        else:
+            da = da.transpose(*self.dims_bc)
+        src = np.asarray(da.values, dtype=np.float64)
+        if src.ndim == 2:
+            src = src[np.newaxis]
+        if src.shape[-2:] != self.lon_bc.shape:
+            raise ValueError(
+                f'Boundary condition variable {name} shape {src.shape[-2:]} '
+                f'does not match its 2D coordinates {self.lon_bc.shape} '
+                '(staggered fields need their own lon/lat on a curvilinear '
+                'source)')
+        # Fill land/no-data with the nearest valid value (index space) so that
+        # coastal target points do not pick up NaN corners.
+        return _fill_nan_nearest(src)
+
+    def _interp_source_curvilinear(self, name, lon_t, lat_t, mask_t, time, tw):
+        weights = self._curvilinear_weights(lon_t, lat_t, mask_t)
+        src = self._prepare_source_curvilinear(
+            name, self.var[name], None if tw is None else tw['needed'])
+        flat = src.reshape(src.shape[0], -1)
+        spatial = np.einsum('tpk,pk->tp', flat[:, weights['idx']], weights['w'])
+        spatial[:, weights['outside']] = np.nan
+        spatial = spatial.reshape((src.shape[0],) + weights['shape'])
+
+        if tw is None:
+            result = np.repeat(spatial[:1], len(time), axis=0)
+        else:
+            k0 = np.array([tw['pos'][int(i)] for i in tw['i0']])
+            k1 = np.array([tw['pos'][int(i)] for i in tw['i1']])
+            result = (tw['w0'][:, None, None] * spatial[k0]
+                      + tw['w1'][:, None, None] * spatial[k1])
+        if mask_t is not None:
+            result[:, mask_t] = np.nan
+        return result
 
     def _prepare_source_2D(self, name, da):
         if self.name_time_bc is not None and self.name_time_bc in da.dims:
@@ -355,6 +563,8 @@ class _BcFields:
 
     def _interp_source(self, name, lon_t, lat_t, mask_t, time, tw):
         """Interpolate source variable `name` onto the target points, in space and time."""
+        if self.curvilinear:
+            return self._interp_source_curvilinear(name, lon_t, lat_t, mask_t, time, tw)
         out_shape = lon_t.shape
         x_flat = lon_t.T.ravel()
         y_flat = lat_t.T.ravel()
@@ -3367,11 +3577,21 @@ class Model_qgsw(M):
                 ds = ds.assign_coords({name_lon:((name_lon, (lon.data + 180) % 360 - 180))})
             ds = ds.sortby(name_lon)    
 
-            self.c = grid.interp2d(ds,
-                                   config.MOD.name_var_c,
-                                   State.lon,
-                                   State.lat)
-            
+            # Same interpolation as the MDT ('cubic': bicubic spline on the
+            # source lon/lat axes, source NaNs filled with nearest valid value).
+            c_interp = getattr(config.MOD, 'c_interp', None) or 'cubic'
+            try:
+                self.c = self._interp_mdt_field(ds, config.MOD.name_var_c,
+                                                config.MOD.name_var_c['var'],
+                                                State.lon, State.lat, c_interp)
+            except ValueError as e:
+                if c_interp != 'cubic':
+                    raise
+                # No finite source value around the tile: keep the NaN
+                # fallback below (cmin/cmax).
+                print(f'Warning: {e}')
+                self.c = np.full((State.ny, State.nx), np.nan)
+
             # Replace NaN before cmin/cmax clamping (NaN < x is False,
             # so NaN would survive the clamp and propagate to H as 0,
             # creating sharp unphysical gradients that destabilise the model).
@@ -5653,7 +5873,7 @@ class Model_qgsw(M):
         names = {'lon': name_var_mdt['lon'], 'lat': name_var_mdt['lat'],
                  'var': name_var}
         if method not in ('cubic', 'linear'):
-            raise ValueError(f"mdt_interp must be 'cubic' or 'linear', got {method!r}")
+            raise ValueError(f"interpolation method (mdt_interp/c_interp) must be 'cubic' or 'linear', got {method!r}")
         lon_t = np.asarray(lon_t, dtype=float)
         lat_t = np.asarray(lat_t, dtype=float)
         if method == 'linear':
@@ -6413,8 +6633,6 @@ class Model_qgsw(M):
                 u, v, h = self.jstep_jit(t_chunk, u, v, h, H, g_prime_control, Fu, Fv, Fh, u_b, v_b, h_b,
                                           taux=taux, tauy=tauy, h_wind=h_wind, wind_strength=wind_strength, nstep=n_chunk)
             step_done += n_chunk
-
-
 
         if self.nl > 1:
             # Convert back: (1, nl, nx, ny) → (nl, ny, nx)
